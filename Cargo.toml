@@ -1,6 +1,6 @@
 [package]
 name = "BoooMar"
-version = "1.0.0"
+version = "1.2.0"
 edition = "2021"
 description = "Fast, lightweight Game Booster & Process Manager for Windows"
 build = "build.rs"
