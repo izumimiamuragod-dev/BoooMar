@@ -1,7 +1,7 @@
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::extras::shared_apps_dir;
@@ -39,6 +39,9 @@ pub fn find_tgws_exe() -> Option<PathBuf> {
         );
     }
 
+    if let Some(p) = crate::extras_cfg::quick_find_tgws() {
+        return Some(p);
+    }
     candidates.into_iter().find(|p| p.exists())
 }
 
@@ -147,6 +150,9 @@ fn check_tcp_local(host: &str, port: u16) -> bool {
 
 pub fn start_tgws(exe_path: &std::path::Path) -> Result<String, String> {
     Command::new(exe_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Не удалось запустить TgWsProxy: {}", e))?;
     Ok("TgWsProxy запущен.".to_string())
@@ -158,10 +164,13 @@ pub fn stop_tgws() -> Result<String, String> {
 
     for target in ["TgWsProxy_windows.exe", "TgWsProxy.exe"] {
         let mut cmd = Command::new("taskkill");
-        cmd.args(["/F", "/IM", target]);
+        cmd.args(["/F", "/T", "/IM", target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         #[cfg(target_os = "windows")]
         cmd.creation_flags(0x08000000);
-        let _ = cmd.output();
+        let _ = cmd.status();
     }
     Ok("TgWsProxy остановлен.".to_string())
 }
@@ -174,4 +183,73 @@ pub fn build_tg_proxy_link(cfg: &TgWsConfig) -> Option<String> {
         "tg://proxy?server={}&port={}&secret={}",
         cfg.host, cfg.port, cfg.secret
     ))
+}
+
+/// Find the real Telegram / AyuGram executable currently installed or running on the PC.
+pub fn find_telegram_exe(snap: &SystemSnapshot) -> Option<PathBuf> {
+    for proc_ in snap.sys.processes().values() {
+        let name = proc_.name().to_string_lossy().to_ascii_lowercase();
+        if name == "telegram.exe" || name == "ayugram.exe" {
+            if let Some(exe) = proc_.exe() {
+                if exe.exists() {
+                    return Some(exe.to_path_buf());
+                }
+            }
+        }
+    }
+
+    // Query Windows `tg://` protocol handler from registry
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("reg");
+        cmd.args(["query", r"HKCR\tg\shell\open\command", "/ve"])
+            .stdin(Stdio::null())
+            .creation_flags(0x08000000);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(first_q) = text.find('"') {
+                    if let Some(second_q) = text[first_q + 1..].find('"') {
+                        let p = PathBuf::from(&text[first_q + 1..first_q + 1 + second_q]);
+                        if p.exists() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let p = PathBuf::from(appdata)
+            .join("Telegram Desktop")
+            .join("Telegram.exe");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        for sub in ["Telegram Desktop\\Telegram.exe", "AyuGram Desktop\\AyuGram.exe"] {
+            let p = PathBuf::from(&local).join(sub);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn open_proxy_in_telegram(snap: &SystemSnapshot, link: &str) -> Result<String, String> {
+    let exe = find_telegram_exe(snap).ok_or_else(|| {
+        "Telegram не найден на ПК (проверь установку Telegram Desktop).".to_string()
+    })?;
+    Command::new(&exe)
+        .args(["--", link])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Не удалось открыть Telegram: {}", e))?;
+    Ok(format!("Прокси передан в {}.", exe.file_name().and_then(|n| n.to_str()).unwrap_or("Telegram")))
 }

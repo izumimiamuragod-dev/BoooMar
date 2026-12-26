@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 
+use crate::extras_cfg::{quick_find_zapret, save_zapret_quick_bat, ExtrasConfig};
 use crate::process::SystemSnapshot;
 
 #[derive(Debug, Clone)]
@@ -11,6 +13,7 @@ pub struct ZapretStatus {
     pub pid: Option<u32>,
     pub service_running: bool,
     pub active_preset: Option<String>,
+    pub saved_preset: Option<String>,
     pub presets: Vec<String>,
 }
 
@@ -32,25 +35,7 @@ pub fn find_zapret_dir() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    // Fallback: scan C:\Games\My for any folder starting with "zapret"
-    if let Ok(entries) = fs::read_dir(r"C:\Games\My") {
-        let mut dirs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_dir()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|s| s.to_ascii_lowercase().starts_with("zapret"))
-                        .unwrap_or(false)
-            })
-            .collect();
-        dirs.sort();
-        if let Some(last) = dirs.pop() {
-            return Some(last);
-        }
-    }
-    None
+    quick_find_zapret()
 }
 
 pub fn query_zapret_status(snap: &SystemSnapshot) -> ZapretStatus {
@@ -59,22 +44,32 @@ pub fn query_zapret_status(snap: &SystemSnapshot) -> ZapretStatus {
 
     for (p, proc_) in snap.sys.processes() {
         let name = proc_.name().to_string_lossy().to_ascii_lowercase();
-        if name == "winws2.exe" || name == "winws.exe" {
+        if name == "winws2.exe" || name == "winws.exe" || name == "goodbyedpi.exe" {
             pid = Some(p.as_u32());
             break;
         }
     }
 
-    let service_running = is_service_running("winws2");
+    let service_running = if pid.is_some() {
+        is_service_running("winws2") || is_service_running("zapret")
+    } else {
+        false
+    };
     let presets = root_dir
         .as_deref()
-        .map(list_presets)
+        .map(list_presets_and_bats)
         .unwrap_or_default();
-    let active_preset = if pid.is_some() {
+    let active_preset = if pid.is_some() || service_running {
         root_dir.as_deref().and_then(detect_active_preset)
     } else {
         None
     };
+
+    let cfg = ExtrasConfig::load();
+    let saved_preset = cfg
+        .zapret_last_preset
+        .or(cfg.zapret_saved_bat)
+        .or_else(|| presets.first().cloned());
 
     ZapretStatus {
         root_dir,
@@ -82,13 +77,15 @@ pub fn query_zapret_status(snap: &SystemSnapshot) -> ZapretStatus {
         pid,
         service_running,
         active_preset,
+        saved_preset,
         presets,
     }
 }
 
-fn list_presets(root: &Path) -> Vec<String> {
-    let presets_dir = root.join("presets");
+/// Supports BOTH `zapret2-next` (`presets/*.txt.in`) AND classic `zapret-discord-youtube` (`*.bat`).
+fn list_presets_and_bats(root: &Path) -> Vec<String> {
     let mut list = Vec::new();
+    let presets_dir = root.join("presets");
     if let Ok(entries) = fs::read_dir(presets_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -101,13 +98,31 @@ fn list_presets(root: &Path) -> Vec<String> {
             }
         }
     }
+
+    // Classic .bat presets (general.bat, general (ALT).bat, etc.)
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".bat")
+                    && !lower.starts_with("service")
+                    && !lower.contains("uninstall")
+                    && !lower.contains("update")
+                {
+                    list.push(name.to_string());
+                }
+            }
+        }
+    }
+
     list.sort_by(|a, b| {
-        // Put general & NEXT presets near the top
         let score = |s: &str| match s {
             "general" => 0,
             "NEXT BALANCED" => 1,
             "NEXT SAFE" => 2,
-            _ => 3,
+            s if s.to_ascii_lowercase().starts_with("general") => 3,
+            _ => 4,
         };
         score(a).cmp(&score(b)).then_with(|| a.cmp(b))
     });
@@ -115,7 +130,6 @@ fn list_presets(root: &Path) -> Vec<String> {
 }
 
 fn detect_active_preset(root: &Path) -> Option<String> {
-    // Check most recently modified runtime\manual-*.txt
     let runtime_dir = root.join("runtime");
     let mut latest: Option<(std::time::SystemTime, String)> = None;
     if let Ok(entries) = fs::read_dir(runtime_dir) {
@@ -141,14 +155,69 @@ fn detect_active_preset(root: &Path) -> Option<String> {
     latest.map(|(_, name)| name)
 }
 
-pub fn start_zapret_preset(root: &Path, preset: &str) -> Result<String, String> {
-    let script = root.join("utils").join("run-preset.ps1");
-    if !script.exists() {
-        return Err("Не найден utils\\run-preset.ps1".to_string());
+/// Start Zapret (preset OR `.bat`) in a detached background thread, saving it for quick-toggle & hotkey.
+pub fn spawn_start_zapret(root: PathBuf, preset: String) -> Receiver<Result<String, String>> {
+    let mut cfg = ExtrasConfig::load();
+    if preset.to_ascii_lowercase().ends_with(".bat") {
+        cfg.zapret_saved_bat = Some(preset.clone());
+    } else {
+        cfg.zapret_last_preset = Some(preset.clone());
+    }
+    cfg.zapret_dir = Some(root.display().to_string());
+    let _ = cfg.save();
+    let _ = save_zapret_quick_bat(&root, &preset);
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = start_zapret_sync(&root, &preset);
+        let _ = tx.send(res);
+    });
+    rx
+}
+
+pub fn spawn_stop_zapret(root: Option<PathBuf>) -> Receiver<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = stop_zapret_sync(root.as_deref());
+        let _ = tx.send(res);
+    });
+    rx
+}
+
+pub fn start_zapret_sync(root: &Path, preset: &str) -> Result<String, String> {
+    for p in ["winws2.exe", "winws.exe"] {
+        let _ = hidden_cmd("taskkill")
+            .args(["/F", "/IM", p])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 
-    let mut cmd = hidden_powershell();
-    cmd.arg("-NoProfile")
+    if preset.to_ascii_lowercase().ends_with(".bat") {
+        let bat = root.join(preset);
+        if !bat.exists() {
+            return Err(format!("Не найден батник {}", bat.display()));
+        }
+        let _ = hidden_cmd("cmd.exe")
+            .args(["/C", "call"])
+            .arg(&bat)
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Ошибка запуска .bat: {}", e))?;
+        return Ok(format!("Zapret запущен ({}) — батник сохранён.", preset));
+    }
+
+    let script = root.join("utils").join("run-preset.ps1");
+    if !script.exists() {
+        return Err("Не найден utils\\run-preset.ps1 (выбери .bat файл из списка)".to_string());
+    }
+
+    let status = hidden_powershell()
+        .arg("-NoProfile")
         .arg("-ExecutionPolicy")
         .arg("Bypass")
         .arg("-File")
@@ -156,36 +225,39 @@ pub fn start_zapret_preset(root: &Path, preset: &str) -> Result<String, String> 
         .arg("-Preset")
         .arg(preset)
         .arg("-CloseDelaySeconds")
-        .arg("0");
+        .arg("0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("Ошибка запуска: {}", e))?;
 
-    let output = cmd.output().map_err(|e| format!("Ошибка запуска: {}", e))?;
-    if output.status.success() {
-        Ok(format!("Zapret запущен ({})", preset))
+    if status.success() {
+        Ok(format!("Zapret запущен ({}) — сохранён для быстрого старта.", preset))
     } else {
-        let err = String::from_utf8_lossy(&output.stderr);
-        let out = String::from_utf8_lossy(&output.stdout);
-        let msg = if !err.trim().is_empty() {
-            err.trim().to_string()
-        } else {
-            out.lines().last().unwrap_or("Неизвестная ошибка").to_string()
-        };
-        Err(format!("Не удалось запустить Zapret: {}", msg))
+        Err(format!("Не удалось запустить Zapret ({}).", preset))
     }
 }
 
-pub fn stop_zapret(root: Option<&Path>) -> Result<String, String> {
-    // 1. Stop winws2 service if present
-    let _ = hidden_cmd("sc").args(["stop", "winws2"]).output();
+pub fn stop_zapret_sync(root: Option<&Path>) -> Result<String, String> {
+    for svc in ["winws2", "zapret"] {
+        let _ = hidden_cmd("sc")
+            .args(["stop", svc])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 
-    // 2. Kill winws2.exe and winws.exe
-    let _ = hidden_cmd("taskkill")
-        .args(["/F", "/IM", "winws2.exe"])
-        .output();
-    let _ = hidden_cmd("taskkill")
-        .args(["/F", "/IM", "winws.exe"])
-        .output();
+    for proc_name in ["winws2.exe", "winws.exe", "goodbyedpi.exe"] {
+        let _ = hidden_cmd("taskkill")
+            .args(["/F", "/IM", proc_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 
-    // 3. Stop WinDivert driver cleanly if Zapret root is known
     if let Some(r) = root {
         let svc_ctrl = r.join("utils").join("service-control.ps1");
         if svc_ctrl.exists() {
@@ -196,7 +268,10 @@ pub fn stop_zapret(root: Option<&Path>) -> Result<String, String> {
             );
             let _ = hidden_powershell()
                 .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-                .output();
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
     }
 
@@ -204,7 +279,11 @@ pub fn stop_zapret(root: Option<&Path>) -> Result<String, String> {
 }
 
 fn is_service_running(name: &str) -> bool {
-    let Ok(out) = hidden_cmd("sc").args(["query", name]).output() else {
+    let Ok(out) = hidden_cmd("sc")
+        .args(["query", name])
+        .stdin(Stdio::null())
+        .output()
+    else {
         return false;
     };
     let text = String::from_utf8_lossy(&out.stdout);

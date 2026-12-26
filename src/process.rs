@@ -1,16 +1,21 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-use crate::apps::{identify_app, is_shell_boundary, is_system_protected, AppCategory, AppIdentity};
+use crate::apps::{
+    identify_app, is_shell_boundary, is_standalone_known_app, is_system_protected, AppCategory,
+    AppIdentity,
+};
 use crate::config::WhitelistConfig;
 
 #[derive(Debug, Clone)]
 pub struct AppGroup {
     pub group_key: String,
     pub display_name: String,
+    pub description: String,
     pub category: AppCategory,
     pub raw_names: BTreeSet<String>,
     pub pids: Vec<Pid>,
@@ -51,10 +56,11 @@ pub struct KillReport {
     pub freed_bytes: u64,
     pub vram_before_mb: Option<u64>,
     pub vram_after_mb: Option<u64>,
+    pub mini_opt_note: Option<String>,
 }
 
 struct ProcNode<'a> {
-    raw_name: String,
+    raw_name: Cow<'a, str>,
     parent: Option<Pid>,
     exe: Option<&'a Path>,
     memory: u64,
@@ -66,6 +72,8 @@ pub struct SystemSnapshot {
     pub used_ram: u64,
     pub groups: Vec<AppGroup>,
     pub vram: Option<VramInfo>,
+    /// Processes/groups that Windows protected (e.g. PPL) and cannot be terminated.
+    pub unkillable_keys: HashSet<String>,
 }
 
 impl SystemSnapshot {
@@ -77,6 +85,7 @@ impl SystemSnapshot {
             used_ram: 0,
             groups: Vec::new(),
             vram: None,
+            unkillable_keys: HashSet::new(),
         };
         snap.refresh(true);
         snap
@@ -111,7 +120,7 @@ impl SystemSnapshot {
             nodes.insert(
                 *pid,
                 ProcNode {
-                    raw_name: proc_.name().to_string_lossy().to_string(),
+                    raw_name: proc_.name().to_string_lossy(),
                     parent: proc_.parent(),
                     exe: proc_.exe(),
                     memory: proc_.memory(),
@@ -125,26 +134,22 @@ impl SystemSnapshot {
             if pid == self_pid {
                 continue;
             }
-            if is_system_protected(&node.raw_name, node.exe) {
+            if is_system_protected(node.raw_name.as_ref(), node.exe) {
                 continue;
             }
 
             let id = resolve_group_identity(pid, &nodes);
-            let display_name_ref = id.display_name.clone();
             let entry = map.entry(id.group_key.clone()).or_insert_with(|| AppGroup {
                 group_key: id.group_key,
                 display_name: id.display_name,
+                description: id.description,
                 category: id.category,
                 raw_names: BTreeSet::new(),
                 pids: Vec::new(),
                 memory_bytes: 0,
             });
 
-            if id.category == AppCategory::Discord && entry.display_name == "Discord" {
-                entry.display_name = display_name_ref;
-            }
-
-            entry.raw_names.insert(node.raw_name.clone());
+            entry.raw_names.insert(node.raw_name.to_string());
             entry.pids.push(pid);
             entry.memory_bytes = entry.memory_bytes.saturating_add(node.memory);
         }
@@ -156,6 +161,7 @@ impl SystemSnapshot {
                 .cmp(&a.memory_bytes)
                 .then_with(|| a.display_name.cmp(&b.display_name))
         });
+        groups.shrink_to_fit();
         self.groups = groups;
         trim_self_working_set();
     }
@@ -170,13 +176,13 @@ impl SystemSnapshot {
         self.groups.iter().find(|g| g.category == AppCategory::Steam)
     }
 
-    /// Count only non-whitelisted app groups that can actually be closed.
+    /// Count only non-whitelisted, killable app groups.
     pub fn killable_summary(&self, whitelist: &WhitelistConfig) -> (usize, usize, u64) {
         let mut apps = 0usize;
         let mut procs = 0usize;
         let mut bytes = 0u64;
         for g in &self.groups {
-            if whitelist.is_whitelisted(&g.group_key) {
+            if whitelist.is_whitelisted(&g.group_key) || self.unkillable_keys.contains(&g.group_key) {
                 continue;
             }
             apps += 1;
@@ -190,7 +196,9 @@ impl SystemSnapshot {
         self.groups
             .iter()
             .filter(|g| {
-                if whitelist.is_whitelisted(&g.group_key) {
+                if whitelist.is_whitelisted(&g.group_key)
+                    || self.unkillable_keys.contains(&g.group_key)
+                {
                     return false;
                 }
                 match preset {
@@ -233,6 +241,17 @@ impl SystemSnapshot {
         whitelist: &WhitelistConfig,
         label: &str,
     ) -> KillReport {
+        self.kill_groups_with_opt(group_keys, whitelist, label, false)
+    }
+
+    /// Same as `kill_groups`, optionally running a safe mini-optimization (RAM trim + DNS flush + temp cleanup).
+    pub fn kill_groups_with_opt(
+        &mut self,
+        group_keys: &[String],
+        whitelist: &WhitelistConfig,
+        label: &str,
+        run_mini_opt: bool,
+    ) -> KillReport {
         let vram_before_mb = self.vram.as_ref().map(|v| v.used_mb);
         let key_set: BTreeSet<&str> = group_keys
             .iter()
@@ -252,26 +271,67 @@ impl SystemSnapshot {
             }
         }
 
-        // Expand descendants, then kill parents first and children right after
         let mut all_pids_to_kill = expand_descendants(&self.sys, &target_pids);
         all_pids_to_kill.sort_by_key(|pid| !target_pids.contains(pid));
 
         let mut procs_killed = 0usize;
         let mut freed_bytes = 0u64;
-        for pid in all_pids_to_kill {
-            if let Some(proc_) = self.sys.process(pid) {
+        let mut fallback_pids = Vec::new();
+        for pid in &all_pids_to_kill {
+            if let Some(proc_) = self.sys.process(*pid) {
                 let mem = proc_.memory();
                 if proc_.kill() {
                     procs_killed += 1;
                     freed_bytes = freed_bytes.saturating_add(mem);
+                } else {
+                    fallback_pids.push((*pid, mem));
                 }
             }
         }
 
-        if procs_killed > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(260));
+        for (pid, mem) in fallback_pids {
+            let status = hidden_command("taskkill")
+                .args(["/F", "/T", "/PID", &pid.as_u32().to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if matches!(status, Ok(s) if s.success()) {
+                procs_killed += 1;
+                freed_bytes = freed_bytes.saturating_add(mem);
+            }
         }
+
+        if procs_killed > 0 {
+            for _ in 0..5 {
+                std::thread::sleep(std::time::Duration::from_millis(90));
+                self.sys.refresh_processes_specifics(
+                    ProcessesToUpdate::All,
+                    true,
+                    ProcessRefreshKind::nothing(),
+                );
+                let any_alive = all_pids_to_kill
+                    .iter()
+                    .any(|p| self.sys.process(*p).is_some());
+                if !any_alive {
+                    break;
+                }
+            }
+        }
+
+        let mini_opt_note = if run_mini_opt {
+            Some(crate::optimize::run_mini_optimization())
+        } else {
+            None
+        };
+
         self.refresh(true);
+
+        for key in key_set {
+            if self.groups.iter().any(|g| g.group_key == key) {
+                self.unkillable_keys.insert(key.to_string());
+            }
+        }
         let vram_after_mb = self.vram.as_ref().map(|v| v.used_mb);
 
         KillReport {
@@ -281,13 +341,21 @@ impl SystemSnapshot {
             freed_bytes,
             vram_before_mb,
             vram_after_mb,
+            mini_opt_note,
         }
     }
 }
 
-/// Walk up the parent chain (stopping at shell boundaries like `explorer.exe`) so
-/// child processes such as `Lively.exe -> mpv.exe` inherit the parent app's group.
+/// Walk up the parent chain (stopping at shell boundaries or standalone known apps)
+/// so helper/engine children like `Lively.exe -> mpv.exe` inherit the parent group,
+/// while independent apps like `Discord.exe -> Telegram.exe` remain separate.
 fn resolve_group_identity(pid: Pid, nodes: &HashMap<Pid, ProcNode<'_>>) -> AppIdentity {
+    if let Some(node) = nodes.get(&pid) {
+        if is_standalone_known_app(node.raw_name.as_ref()) {
+            return identify_app(node.raw_name.as_ref(), node.exe);
+        }
+    }
+
     let mut root_pid = pid;
     let mut cur = pid;
     let mut visited: HashSet<Pid> = HashSet::new();
@@ -309,8 +377,8 @@ fn resolve_group_identity(pid: Pid, nodes: &HashMap<Pid, ProcNode<'_>>) -> AppId
             break;
         };
 
-        if is_shell_boundary(&parent_node.raw_name)
-            || is_system_protected(&parent_node.raw_name, parent_node.exe)
+        if is_shell_boundary(parent_node.raw_name.as_ref())
+            || is_system_protected(parent_node.raw_name.as_ref(), parent_node.exe)
         {
             break;
         }
@@ -319,11 +387,11 @@ fn resolve_group_identity(pid: Pid, nodes: &HashMap<Pid, ProcNode<'_>>) -> AppId
         cur = parent_pid;
     }
 
-    let chosen_name = nodes
-        .get(&root_pid)
-        .map(|n| n.raw_name.as_str())
-        .unwrap_or("");
-    identify_app(chosen_name)
+    if let Some(chosen) = nodes.get(&root_pid) {
+        identify_app(chosen.raw_name.as_ref(), chosen.exe)
+    } else {
+        identify_app("", None)
+    }
 }
 
 fn expand_descendants(sys: &System, seeds: &BTreeSet<Pid>) -> Vec<Pid> {
@@ -343,7 +411,7 @@ fn expand_descendants(sys: &System, seeds: &BTreeSet<Pid>) -> Vec<Pid> {
     all.into_iter().collect()
 }
 
-fn hidden_command(program: &str) -> Command {
+pub fn hidden_command(program: &str) -> Command {
     #[cfg(target_os = "windows")]
     use std::os::windows::process::CommandExt;
 
@@ -388,7 +456,7 @@ fn query_nvidia_vram() -> Option<VramInfo> {
 
 /// Ask Windows to trim unused pages from BoooMar's own working set so RAM stays minimal (~1-3 MB).
 #[cfg(target_os = "windows")]
-fn trim_self_working_set() {
+pub fn trim_self_working_set() {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> isize;
@@ -404,7 +472,7 @@ fn trim_self_working_set() {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn trim_self_working_set() {}
+pub fn trim_self_working_set() {}
 
 pub fn format_bytes(bytes: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
