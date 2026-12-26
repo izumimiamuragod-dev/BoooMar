@@ -9,7 +9,9 @@ use crossterm::{
 };
 
 use crate::config::WhitelistConfig;
-use crate::extras::{shared_apps_dir, ExtraToolEntry};
+use crate::extras::{shared_apps_dir, ExtraToolEntry, UpdateCheckResult};
+use crate::extras_cfg::ExtrasConfig;
+use crate::optimize::{OptimizePreset, StartupEntry};
 use crate::process::{format_bytes, AppGroup, BoostPreset, KillReport, SystemSnapshot};
 use crate::tgws::TgWsStatus;
 use crate::vpn::{IncyStatus, PingState};
@@ -23,6 +25,8 @@ pub enum Screen {
     Dashboard,
     Picker,
     Whitelist,
+    Optimize,
+    OptimizeDetail,
     ExtrasMenu,
     Zapret,
     Vpn,
@@ -35,6 +39,7 @@ pub enum MenuAction {
     Preset(BoostPreset),
     OpenPicker,
     OpenWhitelist,
+    OpenOptimize,
     OpenExtras,
     Quit,
 }
@@ -74,6 +79,11 @@ pub const MENU_ITEMS: &[MenuItemDef] = &[
     MenuItemDef {
         action: MenuAction::OpenWhitelist,
         label: "Настроить исключения (Whitelist)",
+        category: None,
+    },
+    MenuItemDef {
+        action: MenuAction::OpenOptimize,
+        label: "Оптимизация",
         category: None,
     },
     MenuItemDef {
@@ -141,9 +151,18 @@ pub struct HitZones {
     pub menu_rows: Vec<HitZone>,
     pub picker_rows: Vec<HitZone>,
     pub whitelist_rows: Vec<HitZone>,
+    pub optimize_rows: Vec<HitZone>,
+    pub optimize_action_rows: Vec<HitZone>,
     pub extras_menu_rows: Vec<HitZone>,
+    pub extras_config_btn: Option<HitZone>,
+    pub extras_scan_btn: Option<HitZone>,
+    pub extras_daemon_btn: Option<HitZone>,
+    pub zapret_toggle_btn: Option<HitZone>,
     pub zapret_rows: Vec<HitZone>,
+    pub vpn_toggle_btn: Option<HitZone>,
     pub vpn_rows: Vec<HitZone>,
+    pub tgws_toggle_btn: Option<HitZone>,
+    pub tgws_rows: Vec<HitZone>,
     pub extras_install_rows: Vec<HitZone>,
 }
 
@@ -153,9 +172,18 @@ impl HitZones {
         self.menu_rows.clear();
         self.picker_rows.clear();
         self.whitelist_rows.clear();
+        self.optimize_rows.clear();
+        self.optimize_action_rows.clear();
         self.extras_menu_rows.clear();
+        self.extras_config_btn = None;
+        self.extras_scan_btn = None;
+        self.extras_daemon_btn = None;
+        self.zapret_toggle_btn = None;
         self.zapret_rows.clear();
+        self.vpn_toggle_btn = None;
         self.vpn_rows.clear();
+        self.tgws_toggle_btn = None;
+        self.tgws_rows.clear();
         self.extras_install_rows.clear();
     }
 }
@@ -169,7 +197,15 @@ pub struct AppState {
     pub search_mode: bool,
     pub search_query: String,
     pub whitelist_idx: usize,
+    pub whitelist_scroll: usize,
+    pub optimize_idx: usize,
+    pub optimize_action_idx: usize,
+    pub startup_preview: Vec<StartupEntry>,
     pub extras_menu_idx: usize,
+    pub extras_cfg: ExtrasConfig,
+    pub hotkey_busy: bool,
+    pub daemon_running: bool,
+    pub discovered_summary: Option<String>,
     pub zapret_status: Option<ZapretStatus>,
     pub zapret_idx: usize,
     pub zapret_scroll: usize,
@@ -180,11 +216,14 @@ pub struct AppState {
     pub vpn_search_query: String,
     pub ping_anim_frame: usize,
     pub tgws_status: Option<TgWsStatus>,
+    pub tgws_idx: usize,
     pub extras_tools: Vec<ExtraToolEntry>,
     pub extras_idx: usize,
+    pub update_info: UpdateCheckResult,
     pub last_report: Option<KillReport>,
     pub status_note: Option<String>,
     pub hovered_github: bool,
+    pub hovered_vpn_toggle: bool,
     pub hovered_row: Option<u16>,
     pub hits: HitZones,
 }
@@ -200,7 +239,15 @@ impl AppState {
             search_mode: false,
             search_query: String::new(),
             whitelist_idx: 0,
+            whitelist_scroll: 0,
+            optimize_idx: 0,
+            optimize_action_idx: 0,
+            startup_preview: Vec::new(),
             extras_menu_idx: 0,
+            extras_cfg: ExtrasConfig::load(),
+            hotkey_busy: false,
+            daemon_running: false,
+            discovered_summary: None,
             zapret_status: None,
             zapret_idx: 0,
             zapret_scroll: 0,
@@ -211,11 +258,14 @@ impl AppState {
             vpn_search_query: String::new(),
             ping_anim_frame: 0,
             tgws_status: None,
+            tgws_idx: 0,
             extras_tools: Vec::new(),
             extras_idx: 0,
+            update_info: UpdateCheckResult::default(),
             last_report: None,
             status_note: None,
             hovered_github: false,
+            hovered_vpn_toggle: false,
             hovered_row: None,
             hits: HitZones::default(),
         }
@@ -281,6 +331,8 @@ pub fn render(
         Screen::Whitelist => {
             render_whitelist(&mut out, state, snap, whitelist, box_w, term_h as usize)?
         }
+        Screen::Optimize => render_optimize(&mut out, state, box_w)?,
+        Screen::OptimizeDetail => render_optimize_detail(&mut out, state, box_w)?,
         Screen::ExtrasMenu => render_extras_menu(&mut out, state, box_w)?,
         Screen::Zapret => render_zapret(&mut out, state, box_w, term_h as usize)?,
         Screen::Vpn => render_vpn(&mut out, state, box_w, term_h as usize)?,
@@ -302,23 +354,9 @@ fn render_dashboard<W: Write>(
 ) -> io::Result<()> {
     let mut row: u16 = 0;
 
-    // ── Top Box: System & Key Apps ──────────────────────────────────────────
     draw_box_top(out, box_w, "BoooMar", "Game Booster & Process Manager")?;
     row += 1;
 
-    write_box_line_styled(out, box_w, |w| {
-        w.queue(SetAttribute(Attribute::Bold))?;
-        write!(
-            w,
-            " {:<16} {:<26} {:<16} {}",
-            "Resource", "Status", "Processes", "Details"
-        )?;
-        w.queue(SetAttribute(Attribute::Reset))?;
-        Ok(())
-    })?;
-    row += 1;
-
-    // RAM row
     let ram_pct = if snap.total_ram > 0 {
         (snap.used_ram as f64 / snap.total_ram as f64) * 100.0
     } else {
@@ -352,7 +390,6 @@ fn render_dashboard<W: Write>(
     })?;
     row += 1;
 
-    // GPU VRAM row
     write_box_line_styled(out, box_w, |w| {
         w.queue(SetForegroundColor(Color::Cyan))?;
         write!(w, " {:<16}", "GPU VRAM")?;
@@ -377,7 +414,6 @@ fn render_dashboard<W: Write>(
     })?;
     row += 1;
 
-    // Discord row
     write_box_line_styled(out, box_w, |w| {
         w.queue(SetForegroundColor(Color::Cyan))?;
         write!(w, " {:<16}", "Discord")?;
@@ -402,7 +438,6 @@ fn render_dashboard<W: Write>(
     })?;
     row += 1;
 
-    // Steam row
     write_box_line_styled(out, box_w, |w| {
         w.queue(SetForegroundColor(Color::Cyan))?;
         write!(w, " {:<16}", "Steam")?;
@@ -421,7 +456,6 @@ fn render_dashboard<W: Write>(
     })?;
     row += 1;
 
-    // Killable summary row (excludes whitelisted apps!)
     let (killable_apps, killable_procs, killable_mem) = snap.killable_summary(whitelist);
     write_box_line_styled(out, box_w, |w| {
         w.queue(SetForegroundColor(Color::Cyan))?;
@@ -442,7 +476,6 @@ fn render_dashboard<W: Write>(
     draw_box_bottom_plain(out, box_w)?;
     row += 1;
 
-    // ── Muted Info + Clickable GitHub Link ──────────────────────────────────
     let prefix = " Системные процессы, драйверы и WL защищены.  GitHub: ";
     let col_start = prefix.chars().count() as u16;
     let col_end = col_start + GITHUB_LABEL.chars().count() as u16;
@@ -468,7 +501,6 @@ fn render_dashboard<W: Write>(
     )?;
     row += 1;
 
-    // ── Second Box: Last Boost Report OR Top Active Consumers ───────────────
     if let Some(report) = &state.last_report {
         draw_box_top(out, box_w, "Boost Complete", &report.preset_label)?;
         row += 1;
@@ -490,6 +522,15 @@ fn render_dashboard<W: Write>(
             Ok(())
         })?;
         row += 1;
+        if let Some(opt_note) = &report.mini_opt_note {
+            write_box_line_styled(out, box_w, |w| {
+                w.queue(SetForegroundColor(Color::Cyan))?;
+                write!(w, " ✓ {}", truncate(opt_note, box_w.saturating_sub(8)))?;
+                w.queue(ResetColor)?;
+                Ok(())
+            })?;
+            row += 1;
+        }
         draw_box_bottom_plain(out, box_w)?;
         row += 1;
     } else {
@@ -530,11 +571,9 @@ fn render_dashboard<W: Write>(
         row += 1;
     }
 
-    // ── Spacer before Action Menu ───────────────────────────────────────────
     write!(out, "\x1b[K\r\n")?;
     row += 1;
 
-    // ── Action Menu (with mini-categories and right-aligned hints) ──────────
     out.queue(SetForegroundColor(Color::Cyan))?;
     write!(out, "» ")?;
     out.queue(SetAttribute(Attribute::Bold))?;
@@ -569,15 +608,18 @@ fn render_dashboard<W: Write>(
                 }
             }
             MenuAction::OpenPicker => "Ручной выбор программ с поиском".to_string(),
-            MenuAction::OpenWhitelist => "Защита программ от пресетов".to_string(),
-            MenuAction::OpenExtras => "Zapret, VPN (INCY), TgWsProxy, загрузки".to_string(),
+            MenuAction::OpenWhitelist => "Защита запущенных программ от пресетов".to_string(),
+            MenuAction::OpenOptimize => "ПК, сеть, автозапуск VBS + бэкапы".to_string(),
+            MenuAction::OpenExtras => format!(
+                "Zapret, VPN, TgWsProxy · Хоткей: {}",
+                state.extras_cfg.hotkey
+            ),
             MenuAction::Quit => "Выход из программы (Esc / Q)".to_string(),
         };
 
         let is_selected = idx == state.menu_idx;
         let is_hovered = state.hovered_row == Some(row);
 
-        // Hit zone covers the entire left label column without touching the description
         state.hits.menu_rows.push(HitZone {
             row,
             col_start: 2,
@@ -612,7 +654,6 @@ fn render_dashboard<W: Write>(
         row += 1;
     }
 
-    // ── Bottom Notification Area ────────────────────────────────────────────
     if let Some(note) = &state.status_note {
         write!(out, "\x1b[K\r\n")?;
         out.queue(SetForegroundColor(Color::Yellow))?;
@@ -652,8 +693,8 @@ fn render_picker<W: Write>(
         w.queue(SetAttribute(Attribute::Bold))?;
         write!(
             w,
-            "   {:<4} {:<27} {:<8} {:<10} {}",
-            "Sel", "App", "Procs", "RAM", "Category"
+            "   {:<4} {:<24} {:<6} {:<9} {:<15} {}",
+            "Sel", "App", "Proc", "RAM", "Тип", "Описание"
         )?;
         w.queue(SetAttribute(Attribute::Reset))?;
         Ok(())
@@ -671,17 +712,18 @@ fn render_picker<W: Write>(
         for (rel_i, g) in filtered[state.picker_scroll..end].iter().enumerate() {
             let abs_i = state.picker_scroll + rel_i;
             let row = 2 + rel_i as u16;
-            let name_s = truncate(&sanitize_ui_text(&g.display_name), 26);
+            let name_s = truncate(&sanitize_ui_text(&g.display_name), 23);
             state.hits.picker_rows.push(HitZone {
                 row,
                 col_start: 4,
-                col_end: 35,
+                col_end: 50,
                 index: abs_i,
             });
             let cursor = abs_i == state.picker_idx;
             let hovered = state.hovered_row == Some(row);
             let checked = state.selected_keys.contains(&g.group_key);
             let is_wl = whitelist.is_whitelisted(&g.group_key);
+            let desc_max = box_w.saturating_sub(72);
 
             write_box_line_styled(out, box_w, |w| {
                 if cursor {
@@ -705,18 +747,21 @@ fn render_picker<W: Write>(
                 } else {
                     w.queue(ResetColor)?;
                 }
-                write!(w, "{:<27}", name_s)?;
+                write!(w, "{:<24}", name_s)?;
                 w.queue(SetAttribute(Attribute::Reset))?;
 
-                write!(w, " {:>3} pr  ", g.pids.len())?;
+                write!(w, " {:>3}p  ", g.pids.len())?;
                 w.queue(SetForegroundColor(Color::Green))?;
                 write!(w, "{:>9} ", format_bytes(g.memory_bytes))?;
+                w.queue(SetForegroundColor(Color::Cyan))?;
+                write!(w, "{:<14} ", truncate(g.category.label(), 14))?;
                 w.queue(SetForegroundColor(Color::DarkGrey))?;
-                write!(w, " {}", g.category.label())?;
                 if is_wl {
                     w.queue(SetForegroundColor(Color::Yellow))?;
-                    write!(w, " [wl]")?;
+                    write!(w, "[wl] ")?;
+                    w.queue(SetForegroundColor(Color::DarkGrey))?;
                 }
+                write!(w, "{}", truncate(&g.description, desc_max))?;
                 w.queue(ResetColor)?;
                 Ok(())
             })?;
@@ -759,75 +804,351 @@ fn render_whitelist<W: Write>(
     box_w: usize,
     term_h: usize,
 ) -> io::Result<()> {
-    let mut keys: Vec<(String, String)> = snap
-        .groups
-        .iter()
-        .map(|g| (g.group_key.clone(), g.display_name.clone()))
-        .collect();
-    for saved in &whitelist.protected_keys {
-        if !keys.iter().any(|(k, _)| k == saved) {
-            keys.push((saved.clone(), saved.clone()));
+    let running = &snap.groups;
+
+    if running.is_empty() {
+        state.whitelist_idx = 0;
+        state.whitelist_scroll = 0;
+    } else if state.whitelist_idx >= running.len() {
+        state.whitelist_idx = running.len() - 1;
+    }
+
+    let max_rows = term_h.saturating_sub(11).max(6);
+    if state.whitelist_idx < state.whitelist_scroll {
+        state.whitelist_scroll = state.whitelist_idx;
+    } else if state.whitelist_idx >= state.whitelist_scroll + max_rows {
+        state.whitelist_scroll = state.whitelist_idx + 1 - max_rows;
+    }
+    let max_scroll = running.len().saturating_sub(max_rows);
+    state.whitelist_scroll = state.whitelist_scroll.min(max_scroll);
+
+    draw_box_top(
+        out,
+        box_w,
+        "BoooMar · Исключения (Whitelist)",
+        "Только запущенные · защита от пресетов",
+    )?;
+
+    write_box_line_styled(out, box_w, |w| {
+        w.queue(SetAttribute(Attribute::Bold))?;
+        write!(
+            w,
+            "   {:<4} {:<26} {:<15} {}",
+            "WL", "Приложение", "Тип", "Описание"
+        )?;
+        w.queue(SetAttribute(Attribute::Reset))?;
+        Ok(())
+    })?;
+
+    if running.is_empty() {
+        write_box_line_styled(out, box_w, |w| {
+            w.queue(SetForegroundColor(Color::DarkGrey))?;
+            write!(w, " Сейчас нет запущенных пользовательских программ.")?;
+            w.queue(ResetColor)?;
+            Ok(())
+        })?;
+    } else {
+        let end = (state.whitelist_scroll + max_rows).min(running.len());
+        let desc_max = box_w.saturating_sub(56);
+
+        for (rel_i, g) in running[state.whitelist_scroll..end].iter().enumerate() {
+            let abs_i = state.whitelist_scroll + rel_i;
+            let row = 2 + rel_i as u16;
+            let name_s = truncate(&sanitize_ui_text(&g.display_name), 25);
+            state.hits.whitelist_rows.push(HitZone {
+                row,
+                col_start: 3,
+                col_end: (box_w.saturating_sub(3)) as u16,
+                index: abs_i,
+            });
+            let cursor = abs_i == state.whitelist_idx;
+            let hovered = state.hovered_row == Some(row);
+            let protected = whitelist.is_whitelisted(&g.group_key);
+
+            write_box_line_styled(out, box_w, |w| {
+                if cursor {
+                    w.queue(SetForegroundColor(Color::Cyan))?;
+                    write!(w, " » ")?;
+                } else {
+                    write!(w, "   ")?;
+                }
+
+                if protected {
+                    w.queue(SetForegroundColor(Color::Green))?;
+                    write!(w, "[✓] ")?;
+                } else {
+                    w.queue(SetForegroundColor(Color::DarkGrey))?;
+                    write!(w, "[ ] ")?;
+                }
+
+                if cursor || hovered {
+                    w.queue(SetForegroundColor(Color::Cyan))?;
+                    w.queue(SetAttribute(Attribute::Bold))?;
+                } else {
+                    w.queue(ResetColor)?;
+                }
+                write!(w, "{:<26}", name_s)?;
+                w.queue(SetAttribute(Attribute::Reset))?;
+                w.queue(SetForegroundColor(Color::Cyan))?;
+                write!(w, " {:<14}", truncate(g.category.label(), 14))?;
+                w.queue(SetForegroundColor(Color::DarkGrey))?;
+                write!(w, " {}", truncate(&g.description, desc_max))?;
+                w.queue(ResetColor)?;
+                Ok(())
+            })?;
         }
     }
 
-    if keys.is_empty() {
-        state.whitelist_idx = 0;
-    } else if state.whitelist_idx >= keys.len() {
-        state.whitelist_idx = keys.len() - 1;
+    draw_box_bottom_plain(out, box_w)?;
+
+    let inactive_wl: Vec<&str> = whitelist
+        .protected_keys
+        .iter()
+        .filter(|k| !running.iter().any(|g| g.group_key == **k))
+        .map(String::as_str)
+        .collect();
+
+    out.queue(SetForegroundColor(Color::DarkGrey))?;
+    if !running.is_empty() {
+        write!(
+            out,
+            " Показано {}-{} из {} · Space / ЛКМ — защита · Esc / ПКМ — назад\x1b[K\r\n",
+            state.whitelist_scroll + 1,
+            (state.whitelist_scroll + max_rows).min(running.len()),
+            running.len()
+        )?;
+    }
+    if !inactive_wl.is_empty() {
+        write!(
+            out,
+            " Также защищены (не запущены): {}\x1b[K\r\n",
+            truncate(&inactive_wl.join(", "), box_w.saturating_sub(34))
+        )?;
+    }
+    out.queue(ResetColor)?;
+    Ok(())
+}
+
+fn render_optimize<W: Write>(
+    out: &mut W,
+    state: &mut AppState,
+    box_w: usize,
+) -> io::Result<()> {
+    draw_box_top(
+        out,
+        box_w,
+        "BoooMar · Оптимизация",
+        "Пресеты ПК, сети, автозагрузки и бэкапы",
+    )?;
+
+    let presets = OptimizePreset::ALL;
+    if state.optimize_idx >= presets.len() + 1 {
+        state.optimize_idx = presets.len();
     }
 
-    draw_box_top(out, box_w, "BoooMar · Исключения (Whitelist)", "Защита от пресетов")?;
-
-    let max_rows = term_h.saturating_sub(9).max(6);
-    let start = state.whitelist_idx.saturating_sub(max_rows / 2);
-    let end = (start + max_rows).min(keys.len());
-
-    for (rel_i, (key, name)) in keys[start..end].iter().enumerate() {
-        let abs_i = start + rel_i;
-        let row = 1 + rel_i as u16;
-        let name_s = truncate(&sanitize_ui_text(name), 31);
-        state.hits.whitelist_rows.push(HitZone {
+    let desc_max = box_w.saturating_sub(54);
+    for (i, preset) in presets.iter().enumerate() {
+        let row = 1 + i as u16;
+        state.hits.optimize_rows.push(HitZone {
             row,
-            col_start: 4,
-            col_end: 40,
-            index: abs_i,
+            col_start: 3,
+            col_end: (box_w.saturating_sub(3)) as u16,
+            index: i,
         });
-        let cursor = abs_i == state.whitelist_idx;
+        let cursor = i == state.optimize_idx;
         let hovered = state.hovered_row == Some(row);
-        let protected = whitelist.is_whitelisted(key);
 
         write_box_line_styled(out, box_w, |w| {
-            if cursor {
-                w.queue(SetForegroundColor(Color::Cyan))?;
-                write!(w, " » ")?;
-            } else {
-                write!(w, "   ")?;
-            }
-
-            if protected {
-                w.queue(SetForegroundColor(Color::Green))?;
-                write!(w, "[✓] ")?;
-            } else {
-                w.queue(SetForegroundColor(Color::DarkGrey))?;
-                write!(w, "[ ] ")?;
-            }
-
             if cursor || hovered {
                 w.queue(SetForegroundColor(Color::Cyan))?;
+                write!(w, "{}", if cursor { " » " } else { "   " })?;
                 w.queue(SetAttribute(Attribute::Bold))?;
+                write!(w, "{:<32}", preset.title())?;
+                w.queue(SetAttribute(Attribute::Reset))?;
             } else {
-                w.queue(ResetColor)?;
+                write!(w, "   {:<32}", preset.title())?;
             }
-            write!(w, "{:<32}", name_s)?;
-            w.queue(SetAttribute(Attribute::Reset))?;
+            if preset.has_backup() {
+                w.queue(SetForegroundColor(Color::Green))?;
+                write!(w, "{:<13}", "✓ бэкап")?;
+            } else if *preset == OptimizePreset::CleanJunk {
+                w.queue(SetForegroundColor(Color::DarkGrey))?;
+                write!(w, "{:<13}", "· безопасно")?;
+            } else {
+                w.queue(SetForegroundColor(Color::DarkGrey))?;
+                write!(w, "{:<13}", "· нет бэкапа")?;
+            }
             w.queue(SetForegroundColor(Color::DarkGrey))?;
-            write!(w, " ({})", key)?;
+            write!(w, " {}", truncate(preset.short_desc(), desc_max))?;
             w.queue(ResetColor)?;
             Ok(())
         })?;
     }
 
+    let back_idx = presets.len();
+    let back_row = 1 + back_idx as u16;
+    state.hits.optimize_rows.push(HitZone {
+        row: back_row,
+        col_start: 3,
+        col_end: 30,
+        index: back_idx,
+    });
+    let cursor = state.optimize_idx == back_idx;
+    let hovered = state.hovered_row == Some(back_row);
+    write_box_line_styled(out, box_w, |w| {
+        if cursor || hovered {
+            w.queue(SetForegroundColor(Color::Cyan))?;
+            write!(w, "{}", if cursor { " » " } else { "   " })?;
+            w.queue(SetAttribute(Attribute::Bold))?;
+            write!(w, "← Назад")?;
+            w.queue(SetAttribute(Attribute::Reset))?;
+        } else {
+            write!(w, "   ← Назад")?;
+        }
+        Ok(())
+    })?;
+
     draw_box_bottom_plain(out, box_w)?;
+
+    out.queue(SetForegroundColor(Color::DarkGrey))?;
+    write!(
+        out,
+        " Выбери раздел — внутри будет описание «что именно сделает», бэкап и откат.\x1b[K\r\n"
+    )?;
+    out.queue(ResetColor)?;
+
+    if let Some(note) = &state.status_note {
+        out.queue(SetForegroundColor(Color::Yellow))?;
+        write!(out, "\x1b[K\r\n  ● {}\x1b[K\r\n", note)?;
+        out.queue(ResetColor)?;
+    }
+    Ok(())
+}
+
+fn render_optimize_detail<W: Write>(
+    out: &mut W,
+    state: &mut AppState,
+    box_w: usize,
+) -> io::Result<()> {
+    let preset = OptimizePreset::ALL
+        .get(state.optimize_idx)
+        .copied()
+        .unwrap_or(OptimizePreset::FastStartupVbs);
+
+    draw_box_top(out, box_w, preset.title(), "Что именно сделает")?;
+    let mut row: u16 = 1;
+
+    for line in preset.actions_summary() {
+        write_box_line_styled(out, box_w, |w| {
+            w.queue(SetForegroundColor(Color::DarkGrey))?;
+            write!(w, " {}", truncate(line, box_w.saturating_sub(4)))?;
+            w.queue(ResetColor)?;
+            Ok(())
+        })?;
+        row += 1;
+    }
+
+    if preset == OptimizePreset::FastStartupVbs {
+        write_box_line_styled(out, box_w, |w| {
+            w.queue(SetForegroundColor(Color::Cyan))?;
+            write!(
+                w,
+                " Включено сейчас в автозапуске: {} прог.",
+                state.startup_preview.len()
+            )?;
+            w.queue(ResetColor)?;
+            Ok(())
+        })?;
+        row += 1;
+        for entry in state.startup_preview.iter().take(6) {
+            write_box_line_styled(out, box_w, |w| {
+                w.queue(SetForegroundColor(Color::Green))?;
+                write!(w, "   ✓ ")?;
+                w.queue(ResetColor)?;
+                write!(w, "{}", truncate(&entry.name, 28))?;
+                w.queue(SetForegroundColor(Color::DarkGrey))?;
+                write!(w, "  {}", truncate(&entry.command, box_w.saturating_sub(38)))?;
+                w.queue(ResetColor)?;
+                Ok(())
+            })?;
+            row += 1;
+        }
+        if state.startup_preview.len() > 6 {
+            write_box_line_styled(out, box_w, |w| {
+                w.queue(SetForegroundColor(Color::DarkGrey))?;
+                write!(w, "   ... и ещё {}", state.startup_preview.len() - 6)?;
+                w.queue(ResetColor)?;
+                Ok(())
+            })?;
+            row += 1;
+        }
+    }
+
+    write_box_line_styled(out, box_w, |w| {
+        w.queue(SetForegroundColor(if preset.has_backup() {
+            Color::Green
+        } else {
+            Color::DarkGrey
+        }))?;
+        write!(w, " {}", truncate(&preset.backup_hint(), box_w.saturating_sub(4)))?;
+        w.queue(ResetColor)?;
+        Ok(())
+    })?;
+    row += 1;
+    draw_box_bottom_plain(out, box_w)?;
+    row += 1;
+
+    let apply_label = if preset == OptimizePreset::FastStartupVbs {
+        "Сгенерировать VBS + бэкап"
+    } else {
+        "Применить + бэкап"
+    };
+    let actions = [
+        ("Создать бэкап", "Сохранить текущее состояние в папку бэкапов"),
+        (apply_label, "Сначала делает бэкап, затем применяет изменения"),
+        ("Вернуть бэкап", "Откатить настройки обратно из сохранённого файла"),
+        ("Открыть папку бэкапов", "Показать файлы бэкапов и VBS в Проводнике"),
+        ("← Назад", "Вернуться к списку разделов"),
+    ];
+    if state.optimize_action_idx >= actions.len() {
+        state.optimize_action_idx = actions.len() - 1;
+    }
+
+    draw_box_top(out, box_w, "Действия", "Enter / ЛКМ — выполнить")?;
+    row += 1;
+    for (i, (label, desc)) in actions.iter().enumerate() {
+        state.hits.optimize_action_rows.push(HitZone {
+            row,
+            col_start: 3,
+            col_end: (box_w.saturating_sub(3)) as u16,
+            index: i,
+        });
+        let cursor = i == state.optimize_action_idx;
+        let hovered = state.hovered_row == Some(row);
+        write_box_line_styled(out, box_w, |w| {
+            if cursor || hovered {
+                w.queue(SetForegroundColor(Color::Cyan))?;
+                write!(w, "{}", if cursor { " » " } else { "   " })?;
+                w.queue(SetAttribute(Attribute::Bold))?;
+                write!(w, "{:<30}", label)?;
+                w.queue(SetAttribute(Attribute::Reset))?;
+            } else {
+                write!(w, "   {:<30}", label)?;
+            }
+            w.queue(SetForegroundColor(Color::DarkGrey))?;
+            write!(w, " {}", truncate(desc, box_w.saturating_sub(38)))?;
+            w.queue(ResetColor)?;
+            Ok(())
+        })?;
+        row += 1;
+    }
+    draw_box_bottom_plain(out, box_w)?;
+
+    if let Some(note) = &state.status_note {
+        out.queue(SetForegroundColor(Color::Yellow))?;
+        write!(out, "\x1b[K\r\n  ● {}\x1b[K\r\n", note)?;
+        out.queue(ResetColor)?;
+    }
     Ok(())
 }
 
@@ -836,13 +1157,121 @@ fn render_extras_menu<W: Write>(
     state: &mut AppState,
     box_w: usize,
 ) -> io::Result<()> {
-    draw_box_top(out, box_w, "BoooMar · Дополнительно", "Инструменты и проверки")?;
+    draw_box_top(out, box_w, "BoooMar · Дополнительно", "Инструменты, поиск и хоткей")?;
 
     let mut row: u16 = 1;
+
+    let hk_state = if state.hotkey_busy {
+        ("● переключение", Color::Yellow)
+    } else if state.extras_cfg.hotkey_enabled {
+        ("✓ вкл", Color::Green)
+    } else {
+        ("· выкл", Color::DarkGrey)
+    };
+    let daemon_label = if state.extras_cfg.daemon_autostart && state.daemon_running {
+        "[ Служба: вкл ]"
+    } else if state.extras_cfg.daemon_autostart {
+        "[ Служба: авто ]"
+    } else {
+        "[ Служба: выкл ]"
+    };
+    let cfg_label = "[ Конфиг ]";
+    let scan_label = "[ Поиск по ПК ]";
+
+    let mut cur_col: u16 = 1;
+    cur_col += " Хоткей: ".chars().count() as u16;
+    cur_col += 8;
+    cur_col += 15;
+    let cfg_col_start = cur_col;
+    let cfg_col_end = cfg_col_start + cfg_label.chars().count() as u16;
+    cur_col = cfg_col_end + 2;
+    let scan_col_start = cur_col;
+    let scan_col_end = scan_col_start + scan_label.chars().count() as u16;
+    cur_col = scan_col_end + 2;
+    let daemon_col_start = cur_col;
+    let daemon_col_end = daemon_col_start + daemon_label.chars().count() as u16;
+
+    state.hits.extras_config_btn = Some(HitZone {
+        row,
+        col_start: cfg_col_start,
+        col_end: cfg_col_end,
+        index: 0,
+    });
+    state.hits.extras_scan_btn = Some(HitZone {
+        row,
+        col_start: scan_col_start,
+        col_end: scan_col_end,
+        index: 0,
+    });
+    state.hits.extras_daemon_btn = Some(HitZone {
+        row,
+        col_start: daemon_col_start,
+        col_end: daemon_col_end,
+        index: 0,
+    });
+
+    write_box_line_styled(out, box_w, |w| {
+        w.queue(SetForegroundColor(Color::Cyan))?;
+        write!(w, " Хоткей: ")?;
+        w.queue(SetAttribute(Attribute::Bold))?;
+        w.queue(SetForegroundColor(Color::White))?;
+        write!(w, "{:<8}", truncate(&state.extras_cfg.hotkey, 8))?;
+        w.queue(SetAttribute(Attribute::Reset))?;
+        w.queue(SetForegroundColor(hk_state.1))?;
+        write!(w, "{:<15}", hk_state.0)?;
+        w.queue(SetForegroundColor(Color::Cyan))?;
+        write!(w, "{}", cfg_label)?;
+        write!(w, "  ")?;
+        w.queue(SetForegroundColor(Color::Green))?;
+        write!(w, "{}", scan_label)?;
+        write!(w, "  ")?;
+        w.queue(SetForegroundColor(if state.extras_cfg.daemon_autostart {
+            Color::Green
+        } else {
+            Color::DarkGrey
+        }))?;
+        write!(w, "{}", daemon_label)?;
+        w.queue(ResetColor)?;
+        Ok(())
+    })?;
+    row += 1;
+
+    write_box_line_styled(out, box_w, |w| {
+        w.queue(SetForegroundColor(Color::DarkGrey))?;
+        write!(w, "   {}", "─".repeat(box_w.saturating_sub(8)))?;
+        w.queue(ResetColor)?;
+        Ok(())
+    })?;
+    row += 1;
+
     let desc_max = box_w.saturating_sub(56);
 
-    for (i, (kind, title, desc)) in EXTRAS_MENU_ITEMS.iter().enumerate() {
-        // Divider row between the 3 apps and Check/Back
+    let zapret_installed = state
+        .zapret_status
+        .as_ref()
+        .and_then(|z| z.root_dir.as_ref())
+        .is_some();
+    let incy_installed = state
+        .vpn_status
+        .as_ref()
+        .and_then(|v| v.exe_path.as_ref())
+        .is_some();
+    let tgws_installed = state
+        .tgws_status
+        .as_ref()
+        .and_then(|t| t.exe_path.as_ref())
+        .is_some();
+    let any_missing = !zapret_installed || !incy_installed || !tgws_installed;
+    let has_updates = !state.update_info.updates_available.is_empty();
+
+    let zapret_run = state.zapret_status.as_ref().map(|z| z.is_running).unwrap_or(false);
+    let vpn_run = state
+        .vpn_status
+        .as_ref()
+        .map(|v| v.tunnel_running || v.app_running)
+        .unwrap_or(false);
+
+    for (i, (kind, base_title, base_desc)) in EXTRAS_MENU_ITEMS.iter().enumerate() {
         if matches!(kind, ExtrasMenuItem::CheckAndInstall) {
             write_box_line_styled(out, box_w, |w| {
                 w.queue(SetForegroundColor(Color::DarkGrey))?;
@@ -853,28 +1282,78 @@ fn render_extras_menu<W: Write>(
             row += 1;
         }
 
+        let (title, desc) = match kind {
+            ExtrasMenuItem::CheckAndInstall => {
+                if any_missing {
+                    (
+                        "Скачать программы",
+                        "Не все программы установлены · загрузка".to_string(),
+                    )
+                } else if has_updates {
+                    (
+                        "Обновить программы",
+                        format!(
+                            "Доступны обновления: {}",
+                            state.update_info.updates_available.join(", ")
+                        ),
+                    )
+                } else {
+                    (
+                        "Проверка программ",
+                        "Все программы установлены и актуальны".to_string(),
+                    )
+                }
+            }
+            _ => (*base_title, (*base_desc).to_string()),
+        };
+
         let (status_txt, status_col) = match kind {
-            ExtrasMenuItem::Zapret => match &state.zapret_status {
-                Some(z) if z.is_running => ("✓ Активен".to_string(), Color::Green),
-                _ => ("· Выключен".to_string(), Color::DarkGrey),
-            },
-            ExtrasMenuItem::Vpn => match &state.vpn_status {
-                Some(v) if v.tunnel_running => ("✓ Подключён".to_string(), Color::Green),
-                Some(v) if v.app_running => ("● Запущен".to_string(), Color::Yellow),
-                _ => ("· Выключен".to_string(), Color::DarkGrey),
-            },
-            ExtrasMenuItem::TgWsProxy => match &state.tgws_status {
-                Some(t) if t.is_running => ("✓ Активен".to_string(), Color::Green),
-                _ => ("· Выключен".to_string(), Color::DarkGrey),
-            },
-            ExtrasMenuItem::CheckAndInstall => ("● Проверка".to_string(), Color::Cyan),
+            ExtrasMenuItem::Zapret => {
+                if !zapret_installed {
+                    ("· Не установл.".to_string(), Color::DarkGrey)
+                } else if zapret_run {
+                    ("✓ Активен".to_string(), Color::Green)
+                } else {
+                    ("· Выключен".to_string(), Color::DarkGrey)
+                }
+            }
+            ExtrasMenuItem::Vpn => {
+                if !incy_installed {
+                    ("· Не установл.".to_string(), Color::DarkGrey)
+                } else {
+                    match &state.vpn_status {
+                        Some(v) if v.tunnel_running => ("✓ Подключён".to_string(), Color::Green),
+                        Some(v) if v.app_running => ("● Запущен".to_string(), Color::Yellow),
+                        _ => ("· Выключен".to_string(), Color::DarkGrey),
+                    }
+                }
+            }
+            ExtrasMenuItem::TgWsProxy => {
+                if !tgws_installed {
+                    ("· Не установл.".to_string(), Color::DarkGrey)
+                } else {
+                    match &state.tgws_status {
+                        Some(t) if t.is_running => ("✓ Активен".to_string(), Color::Green),
+                        _ => ("· Выключен".to_string(), Color::DarkGrey),
+                    }
+                }
+            }
+            ExtrasMenuItem::CheckAndInstall => {
+                if any_missing {
+                    ("↓ Скачать".to_string(), Color::Yellow)
+                } else if has_updates {
+                    ("↑ Обновить".to_string(), Color::Yellow)
+                } else {
+                    ("✓ Актуально".to_string(), Color::Green)
+                }
+            }
             ExtrasMenuItem::Back => (String::new(), Color::DarkGrey),
         };
 
         state.hits.extras_menu_rows.push(HitZone {
             row,
             col_start: 3,
-            col_end: 35,
+            col_end: (box_w.saturating_sub(3)) as u16,
             index: i,
         });
 
@@ -893,14 +1372,14 @@ fn render_extras_menu<W: Write>(
             }
 
             w.queue(SetForegroundColor(status_col))?;
-            write!(w, "{:<14}", status_txt)?;
+            write!(w, "{:<15}", status_txt)?;
 
             if hovered && !cursor {
                 w.queue(SetForegroundColor(Color::Cyan))?;
             } else {
                 w.queue(SetForegroundColor(Color::DarkGrey))?;
             }
-            write!(w, " {}", truncate(desc, desc_max))?;
+            write!(w, " {}", truncate(&desc, desc_max))?;
             w.queue(ResetColor)?;
             Ok(())
         })?;
@@ -908,6 +1387,27 @@ fn render_extras_menu<W: Write>(
     }
 
     draw_box_bottom_plain(out, box_w)?;
+
+    if zapret_run && vpn_run {
+        out.queue(SetForegroundColor(Color::Yellow))?;
+        write!(
+            out,
+            "\x1b[K\r\n  ⚠ Не рекомендуется включать VPN и Zapret одновременно.\x1b[K\r\n"
+        )?;
+        out.queue(ResetColor)?;
+    }
+
+    if let Some(disc) = &state.discovered_summary {
+        out.queue(SetForegroundColor(Color::Cyan))?;
+        write!(out, "\x1b[K\r\n  {}\x1b[K\r\n", disc)?;
+        out.queue(ResetColor)?;
+    }
+
+    if let Some(note) = &state.status_note {
+        out.queue(SetForegroundColor(Color::Yellow))?;
+        write!(out, "\x1b[K\r\n  ● {}\x1b[K\r\n", note)?;
+        out.queue(ResetColor)?;
+    }
     Ok(())
 }
 
@@ -924,7 +1424,20 @@ fn render_zapret<W: Write>(
             .root_dir
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "не найден в C:\\Games\\My".to_string());
+            .unwrap_or_else(|| "не найден (нажми Поиск по ПК)".to_string());
+
+        let toggle_label = if z.is_running {
+            "[ Выключить Zapret ]"
+        } else {
+            "[ Включить Zapret ]"
+        };
+        let toggle_col_start: u16 = 45;
+        state.hits.zapret_toggle_btn = Some(HitZone {
+            row: 1,
+            col_start: toggle_col_start,
+            col_end: toggle_col_start + toggle_label.chars().count() as u16,
+            index: 0,
+        });
 
         write_box_line_styled(out, box_w, |w| {
             w.queue(SetForegroundColor(Color::Cyan))?;
@@ -937,10 +1450,16 @@ fn render_zapret<W: Write>(
                 w.queue(SetForegroundColor(Color::DarkGrey))?;
                 write!(w, " {:<26}", "· Выключен")?;
             }
+            if z.is_running {
+                w.queue(SetForegroundColor(Color::Red))?;
+            } else {
+                w.queue(SetForegroundColor(Color::Green))?;
+            }
+            write!(w, "{}", toggle_label)?;
             w.queue(SetForegroundColor(Color::DarkGrey))?;
             write!(
                 w,
-                " Служба winws2: {}",
+                "  winws: {}",
                 if z.service_running { "да" } else { "нет" }
             )?;
             w.queue(ResetColor)?;
@@ -949,9 +1468,13 @@ fn render_zapret<W: Write>(
 
         write_box_line_styled(out, box_w, |w| {
             w.queue(SetForegroundColor(Color::Cyan))?;
-            write!(w, " {:<16}", "Пресет")?;
+            write!(w, " {:<16}", "Пресет / .bat")?;
             w.queue(ResetColor)?;
-            let preset_txt = z.active_preset.as_deref().unwrap_or("—");
+            let preset_txt = z
+                .active_preset
+                .as_deref()
+                .or(z.saved_preset.as_deref())
+                .unwrap_or("—");
             write!(w, " {:<26}", truncate(preset_txt, 25))?;
             w.queue(SetForegroundColor(Color::DarkGrey))?;
             write!(w, " {}", truncate(&dir_str, box_w.saturating_sub(48)))?;
@@ -962,11 +1485,14 @@ fn render_zapret<W: Write>(
         draw_box_bottom_plain(out, box_w)?;
 
         let preset_count = z.presets.len();
-        if preset_count == 0 {
+        let extra_stop = if z.is_running { 1 } else { 0 };
+        let total_items = preset_count + extra_stop;
+
+        if total_items == 0 {
             state.zapret_idx = 0;
             state.zapret_scroll = 0;
-        } else if state.zapret_idx >= preset_count {
-            state.zapret_idx = preset_count - 1;
+        } else if state.zapret_idx >= total_items {
+            state.zapret_idx = total_items - 1;
         }
 
         let max_rows = term_h.saturating_sub(11).max(6);
@@ -976,10 +1502,10 @@ fn render_zapret<W: Write>(
             state.zapret_scroll = state.zapret_idx + 1 - max_rows;
         }
 
-        draw_box_top(out, box_w, "Пресеты", "Enter / ЛКМ — запустить")?;
+        draw_box_top(out, box_w, "Пресеты", "Enter / ЛКМ — вкл или выкл")?;
         let base_row: u16 = 5;
 
-        if preset_count == 0 {
+        if total_items == 0 {
             write_box_line_styled(out, box_w, |w| {
                 w.queue(SetForegroundColor(Color::DarkGrey))?;
                 write!(w, " Пресеты в папке presets/ не найдены.")?;
@@ -987,11 +1513,9 @@ fn render_zapret<W: Write>(
                 Ok(())
             })?;
         } else {
-            let end = (state.zapret_scroll + max_rows).min(preset_count);
-            for (rel_i, name) in z.presets[state.zapret_scroll..end].iter().enumerate() {
-                let abs_i = state.zapret_scroll + rel_i;
+            let end = (state.zapret_scroll + max_rows).min(total_items);
+            for (rel_i, abs_i) in (state.zapret_scroll..end).enumerate() {
                 let row = base_row + rel_i as u16;
-                let name_s = truncate(name, box_w.saturating_sub(10));
                 state.hits.zapret_rows.push(HitZone {
                     row,
                     col_start: 4,
@@ -1000,6 +1524,30 @@ fn render_zapret<W: Write>(
                 });
                 let cursor = abs_i == state.zapret_idx;
                 let hovered = state.hovered_row == Some(row);
+
+                if z.is_running && abs_i == 0 {
+                    write_box_line_styled(out, box_w, |w| {
+                        if cursor {
+                            w.queue(SetForegroundColor(Color::Cyan))?;
+                            write!(w, " » ")?;
+                        } else {
+                            write!(w, "   ")?;
+                        }
+                        w.queue(SetForegroundColor(Color::Red))?;
+                        write!(w, "✖ ")?;
+                        if cursor || hovered {
+                            w.queue(SetAttribute(Attribute::Bold))?;
+                        }
+                        write!(w, "Выключить Zapret")?;
+                        w.queue(SetAttribute(Attribute::Reset))?;
+                        Ok(())
+                    })?;
+                    continue;
+                }
+
+                let preset_i = abs_i - extra_stop;
+                let name = &z.presets[preset_i];
+                let name_s = truncate(name, box_w.saturating_sub(10));
                 let is_active = z
                     .active_preset
                     .as_deref()
@@ -1037,6 +1585,15 @@ fn render_zapret<W: Write>(
         draw_box_bottom_plain(out, box_w)?;
     }
 
+    if state.vpn_status.as_ref().map(|v| v.tunnel_running || v.app_running).unwrap_or(false) {
+        out.queue(SetForegroundColor(Color::Yellow))?;
+        write!(
+            out,
+            "\x1b[K\r\n  ⚠ VPN (INCY) сейчас включён — не рекомендуется запускать Zapret одновременно с VPN.\x1b[K\r\n"
+        )?;
+        out.queue(ResetColor)?;
+    }
+
     if let Some(note) = &state.status_note {
         out.queue(SetForegroundColor(Color::Yellow))?;
         write!(out, "\x1b[K\r\n  ● {}\x1b[K\r\n", note)?;
@@ -1067,24 +1624,44 @@ fn render_vpn<W: Write>(
         (false, false, "—".to_string(), 0)
     };
 
+    let toggle_label = if tun_run || app_run {
+        "[ Выключить VPN ]"
+    } else {
+        "[ Включить VPN ]"
+    };
+    let toggle_col_start: u16 = 45;
+    state.hits.vpn_toggle_btn = Some(HitZone {
+        row: 1,
+        col_start: toggle_col_start,
+        col_end: toggle_col_start + toggle_label.chars().count() as u16,
+        index: 0,
+    });
+
     write_box_line_styled(out, box_w, |w| {
         w.queue(SetForegroundColor(Color::Cyan))?;
         write!(w, " {:<16}", "Статус")?;
         if tun_run {
             w.queue(SetForegroundColor(Color::Green))?;
             write!(w, " {:<26}", "✓ Подключён (TUN)")?;
-            w.queue(SetForegroundColor(Color::DarkGrey))?;
-            write!(w, " 127.0.0.1:10808 · серверов: {}", total_srv)?;
         } else if app_run {
             w.queue(SetForegroundColor(Color::Yellow))?;
             write!(w, " {:<26}", "● Запущен (ожидает)")?;
-            w.queue(SetForegroundColor(Color::DarkGrey))?;
-            write!(w, " серверов: {}", total_srv)?;
         } else {
             w.queue(SetForegroundColor(Color::DarkGrey))?;
             write!(w, " {:<26}", "· Выключен")?;
-            write!(w, " серверов: {}", total_srv)?;
         }
+        if state.hovered_vpn_toggle {
+            w.queue(SetForegroundColor(Color::Cyan))?;
+            w.queue(SetAttribute(Attribute::Bold))?;
+        } else if tun_run || app_run {
+            w.queue(SetForegroundColor(Color::Red))?;
+        } else {
+            w.queue(SetForegroundColor(Color::Green))?;
+        }
+        write!(w, "{}", toggle_label)?;
+        w.queue(SetAttribute(Attribute::Reset))?;
+        w.queue(SetForegroundColor(Color::DarkGrey))?;
+        write!(w, "  серверов: {}", total_srv)?;
         w.queue(ResetColor)?;
         Ok(())
     })?;
@@ -1217,6 +1794,14 @@ fn render_vpn<W: Write>(
         out.queue(ResetColor)?;
         write!(out, "{}\x1b[K\r\n", state.vpn_search_query)?;
     }
+    if state.zapret_status.as_ref().map(|z| z.is_running).unwrap_or(false) {
+        out.queue(SetForegroundColor(Color::Yellow))?;
+        write!(
+            out,
+            "\x1b[K\r\n  ⚠ Zapret сейчас включён — не рекомендуется включать VPN одновременно с Zapret.\x1b[K\r\n"
+        )?;
+        out.queue(ResetColor)?;
+    }
     if let Some(note) = &state.status_note {
         out.queue(SetForegroundColor(Color::Yellow))?;
         write!(out, "\x1b[K\r\n  ● {}\x1b[K\r\n", note)?;
@@ -1229,8 +1814,6 @@ pub fn format_server_name(raw: &str) -> String {
     sanitize_ui_text(raw)
 }
 
-/// Convert regional indicator flags to `[XX]`, strip all emojis/pictographs/variation
-/// selectors so terminal column widths never drift, and collapse double spaces.
 pub fn sanitize_ui_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_ri: Option<char> = None;
@@ -1260,7 +1843,6 @@ pub fn sanitize_ui_text(raw: &str) -> String {
         out.push(first);
     }
 
-    // Collapse multiple spaces created by removed emojis
     let mut clean = String::with_capacity(out.len());
     let mut prev_space = false;
     for ch in out.trim().chars() {
@@ -1281,17 +1863,32 @@ fn is_emoji_or_wide_symbol(ch: char) -> bool {
     let c = ch as u32;
     matches!(
         c,
-        0x200D          // ZWJ
-        | 0xFE0E..=0xFE0F // variation selectors
-        | 0x2600..=0x27BF // dingbats / misc symbols (⚡, ❄, etc.)
-        | 0x1F000..=0x1FAFF // all emoji & pictograph blocks
+        0x200D
+        | 0xFE0E..=0xFE0F
+        | 0x2600..=0x27BF
+        | 0x1F000..=0x1FAFF
     )
 }
 
-fn render_tgws<W: Write>(out: &mut W, state: &AppState, box_w: usize) -> io::Result<()> {
+fn render_tgws<W: Write>(out: &mut W, state: &mut AppState, box_w: usize) -> io::Result<()> {
     draw_box_top(out, box_w, "BoooMar · TgWsProxy", "WS-прокси для Telegram")?;
 
+    let is_running = state.tgws_status.as_ref().map(|t| t.is_running).unwrap_or(false);
+
     if let Some(t) = &state.tgws_status {
+        let toggle_btn = if t.is_running {
+            "[ Выключить Proxy ]"
+        } else {
+            "[ Включить Proxy ]"
+        };
+        let toggle_col_start: u16 = 45;
+        state.hits.tgws_toggle_btn = Some(HitZone {
+            row: 1,
+            col_start: toggle_col_start,
+            col_end: toggle_col_start + toggle_btn.chars().count() as u16,
+            index: 0,
+        });
+
         write_box_line_styled(out, box_w, |w| {
             w.queue(SetForegroundColor(Color::Cyan))?;
             write!(w, " {:<16}", "Статус")?;
@@ -1303,13 +1900,22 @@ fn render_tgws<W: Write>(out: &mut W, state: &AppState, box_w: usize) -> io::Res
                 w.queue(SetForegroundColor(Color::DarkGrey))?;
                 write!(w, " {:<26}", "· Выключен")?;
             }
-            if t.port_open {
-                w.queue(SetForegroundColor(Color::Green))?;
-                write!(w, " ✓ Порт слушает")?;
+            if t.is_running {
+                w.queue(SetForegroundColor(Color::Red))?;
             } else {
-                w.queue(SetForegroundColor(Color::DarkGrey))?;
-                write!(w, " · Порт не активен")?;
+                w.queue(SetForegroundColor(Color::Green))?;
             }
+            write!(w, "{}", toggle_btn)?;
+            w.queue(SetForegroundColor(if t.port_open {
+                Color::Green
+            } else {
+                Color::DarkGrey
+            }))?;
+            write!(
+                w,
+                "  {}",
+                if t.port_open { "✓ порт открыт" } else { "· порт закрыт" }
+            )?;
             w.queue(ResetColor)?;
             Ok(())
         })?;
@@ -1357,6 +1963,55 @@ fn render_tgws<W: Write>(out: &mut W, state: &AppState, box_w: usize) -> io::Res
         })?;
     }
 
+    draw_box_bottom_plain(out, box_w)?;
+
+    let toggle_lbl = if is_running {
+        "Выключить TgWsProxy"
+    } else {
+        "Включить TgWsProxy"
+    };
+    let actions = [
+        (toggle_lbl, "Запуск / остановка прокси (T)"),
+        ("Подключить в Telegram", "Открыть прокси сразу в Telegram (C)"),
+        ("← Назад", "Вернуться в Дополнительно"),
+    ];
+
+    if state.tgws_idx >= actions.len() {
+        state.tgws_idx = actions.len() - 1;
+    }
+
+    draw_box_top(out, box_w, "Управление", "Enter / ЛКМ — выполнить")?;
+    let base_row: u16 = 6;
+    for (i, (label, desc)) in actions.iter().enumerate() {
+        let row = base_row + i as u16;
+        state.hits.tgws_rows.push(HitZone {
+            row,
+            col_start: 4,
+            col_end: 36,
+            index: i,
+        });
+        let cursor = i == state.tgws_idx;
+        let hovered = state.hovered_row == Some(row);
+        write_box_line_styled(out, box_w, |w| {
+            if cursor || hovered {
+                w.queue(SetForegroundColor(Color::Cyan))?;
+                write!(w, "{}", if cursor { " » " } else { "   " })?;
+                w.queue(SetAttribute(Attribute::Bold))?;
+                write!(w, "{:<30}", label)?;
+                w.queue(SetAttribute(Attribute::Reset))?;
+            } else {
+                write!(w, "   {:<30}", label)?;
+            }
+            if hovered && !cursor {
+                w.queue(SetForegroundColor(Color::Cyan))?;
+            } else {
+                w.queue(SetForegroundColor(Color::DarkGrey))?;
+            }
+            write!(w, " {}", desc)?;
+            w.queue(ResetColor)?;
+            Ok(())
+        })?;
+    }
     draw_box_bottom_plain(out, box_w)?;
 
     if let Some(note) = &state.status_note {
@@ -1429,22 +2084,23 @@ fn render_extras<W: Write>(out: &mut W, state: &mut AppState, box_w: usize) -> i
             w.queue(SetAttribute(Attribute::Reset))?;
 
             if let Some(path) = &tool.installed_path {
-                w.queue(SetForegroundColor(Color::Green))?;
-                write!(w, " {:<14}", "Установлен")?;
+                if tool.has_update {
+                    w.queue(SetForegroundColor(Color::Yellow))?;
+                    let tag = tool.latest_tag.as_deref().unwrap_or("обнова");
+                    write!(w, " {:<16}", format!("↑ Обновить ({})", truncate(tag, 7)))?;
+                } else {
+                    w.queue(SetForegroundColor(Color::Green))?;
+                    write!(w, " {:<16}", "✓ Установлен")?;
+                }
                 w.queue(SetForegroundColor(Color::DarkGrey))?;
                 write!(
                     w,
                     " {}",
-                    truncate(&path.display().to_string(), box_w.saturating_sub(42))
+                    truncate(&path.display().to_string(), box_w.saturating_sub(44))
                 )?;
             } else {
                 w.queue(SetForegroundColor(Color::Yellow))?;
-                let action_lbl = if tool.can_auto_install {
-                    "Не найден [скачать]"
-                } else {
-                    "Не установлен"
-                };
-                write!(w, " {:<20}", action_lbl)?;
+                write!(w, " {:<20}", "Не найден [скачать]")?;
                 w.queue(SetForegroundColor(Color::DarkGrey))?;
                 write!(w, " {}", truncate(tool.description, box_w.saturating_sub(48)))?;
             }
@@ -1462,8 +2118,6 @@ fn render_extras<W: Write>(out: &mut W, state: &mut AppState, box_w: usize) -> i
     }
     Ok(())
 }
-
-// ── Box Drawing Helpers (agy-manager aesthetic) ─────────────────────────────
 
 fn draw_box_top<W: Write>(out: &mut W, box_w: usize, left: &str, right: &str) -> io::Result<()> {
     let title = format!(" {} · {} ", left, right);
